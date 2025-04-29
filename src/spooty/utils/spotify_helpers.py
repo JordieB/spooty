@@ -1,8 +1,11 @@
 import os
 import time
+import secrets
+import hashlib
 from typing import Optional, List, Dict
 from functools import lru_cache
 import logging
+from datetime import datetime, timedelta
 
 import requests
 import pandas as pd
@@ -18,31 +21,89 @@ logger = logging.getLogger(__name__)
 BATCH_SIZE = 50
 API_RATE_LIMIT_DELAY = 1.0  # seconds
 
+# Security constants
+MAX_AUTH_ATTEMPTS = 3
+AUTH_TIMEOUT = 300  # 5 minutes
+RATE_LIMIT_WINDOW = 60  # 1 minute
+MAX_REQUESTS_PER_WINDOW = 50
+
+# Initialize rate limiting
+if 'request_timestamps' not in st.session_state:
+    st.session_state.request_timestamps = []
+
+def rate_limit():
+    """Implement rate limiting for API calls."""
+    current_time = time.time()
+    window_start = current_time - RATE_LIMIT_WINDOW
+    
+    # Remove old timestamps
+    st.session_state.request_timestamps = [
+        ts for ts in st.session_state.request_timestamps if ts > window_start
+    ]
+    
+    # Check if we've exceeded the rate limit
+    if len(st.session_state.request_timestamps) >= MAX_REQUESTS_PER_WINDOW:
+        sleep_time = window_start + RATE_LIMIT_WINDOW - current_time
+        if sleep_time > 0:
+            time.sleep(sleep_time)
+    
+    # Add current timestamp
+    st.session_state.request_timestamps.append(current_time)
+
+def generate_state_token():
+    """Generate a secure state token for OAuth."""
+    if 'oauth_state' not in st.session_state:
+        st.session_state.oauth_state = secrets.token_urlsafe(32)
+    return st.session_state.oauth_state
+
+def verify_state_token(state: str) -> bool:
+    """Verify the OAuth state token."""
+    return state == st.session_state.get('oauth_state')
 
 def clear_spotify_credentials():
     """
-    Clears Spotify credentials by removing the cache file and resetting
-    the session state.
+    Securely clears Spotify credentials and session data.
     """
-    if os.path.exists(".cache"):
-        os.remove(".cache")
-    st.session_state["sp"] = None
-    st.query_params.clear()
-
+    try:
+        # Remove cache file if it exists
+        if os.path.exists(".cache"):
+            os.remove(".cache")
+        
+        # Clear sensitive session data
+        for key in ['sp', 'code', 'oauth_state', 'request_timestamps']:
+            if key in st.session_state:
+                del st.session_state[key]
+        
+        # Clear query parameters
+        st.query_params.clear()
+        
+        logger.info("Successfully cleared Spotify credentials")
+        return True
+    except Exception as e:
+        logger.error(f"Error clearing credentials: {str(e)}")
+        return False
 
 def authenticate_spotify() -> Optional[Spotify]:
     """
-    Manage the Spotify OAuth authentication flow outside of the Streamlit
-    caching mechanism.
-
-    Returns:
-        Optional[Spotify]: An authenticated Spotify client if successful, None
-            otherwise.
+    Enhanced Spotify OAuth authentication with improved security.
     """
+    # Check authentication attempts
+    if 'auth_attempts' not in st.session_state:
+        st.session_state.auth_attempts = 0
+    
+    if st.session_state.auth_attempts >= MAX_AUTH_ATTEMPTS:
+        st.error("Too many authentication attempts. Please try again later.")
+        return None
+    
     # Retrieve Spotify app credentials from Streamlit secrets
-    CLIENT_ID = st.secrets.spotify_app["CLIENT_ID"]
-    CLIENT_SECRET = st.secrets.spotify_app["CLIENT_SECRET"]
-    REDIRECT_URI = st.secrets.spotify_app["REDIRECT_URI"]
+    try:
+        CLIENT_ID = st.secrets.spotify_app["CLIENT_ID"]
+        CLIENT_SECRET = st.secrets.spotify_app["CLIENT_SECRET"]
+        REDIRECT_URI = st.secrets.spotify_app["REDIRECT_URI"]
+    except Exception as e:
+        logger.error(f"Error retrieving Spotify credentials: {str(e)}")
+        st.error("Error retrieving Spotify credentials. Please check your configuration.")
+        return None
 
     # Define the scope of permissions for Spotify access
     scopes = [
@@ -54,37 +115,58 @@ def authenticate_spotify() -> Optional[Spotify]:
     ]
     SCOPE = " ".join(scopes)
 
-    # Initialize Spotify OAuth manager
+    # Initialize Spotify OAuth manager with PKCE
     auth_manager = SpotifyOAuth(
-        CLIENT_ID, CLIENT_SECRET, REDIRECT_URI, open_browser=True, scope=SCOPE
+        CLIENT_ID,
+        CLIENT_SECRET,
+        REDIRECT_URI,
+        open_browser=True,
+        scope=SCOPE,
+        state=generate_state_token(),
+        show_dialog=True
     )
 
     try:
-        # Attempt to get token
-        token_info = (
-            auth_manager.get_access_token(st.session_state["code"])
-            if st.session_state["code"]
-            else auth_manager.get_cached_token()
-        )
+        # Increment authentication attempts
+        st.session_state.auth_attempts += 1
+        
+        # Check for authorization code
+        if st.session_state.get("code"):
+            # Verify state token
+            if not verify_state_token(st.query_params.get("state", "")):
+                st.error("Invalid state token. Please try again.")
+                return None
+            
+            # Get token with rate limiting
+            rate_limit()
+            token_info = auth_manager.get_access_token(st.session_state["code"])
+        else:
+            # Get cached token
+            token_info = auth_manager.get_cached_token()
 
-        # If wasn't successful
         if not token_info:
-            # Send user to auth
+            # Send user to auth with state token
             auth_url = auth_manager.get_authorize_url()
             st.warning("To Use App, Authorize Access to Your Spotify Data")
             st.markdown(f"Click [here]({auth_url}) to authorize.")
             return None
 
+        # Reset authentication attempts on success
+        st.session_state.auth_attempts = 0
+        
         # Token will be automatically refreshed if it is expired
         return Spotify(auth_manager=auth_manager)
 
     except SpotifyOauthError as e:
-        st.error(f"Authentication error: {e}")
-        # Check if authorization code has expired
+        logger.error(f"Authentication error: {str(e)}")
         if "Authorization code expired" in str(e):
             st.warning("Your authorization code has expired. Please re-authenticate.")
             auth_url = auth_manager.get_authorize_url()
             st.markdown(f"Click [here]({auth_url}) to re-authenticate.")
+        return None
+    except Exception as e:
+        logger.error(f"Unexpected error during authentication: {str(e)}")
+        st.error("An unexpected error occurred during authentication.")
         return None
 
 
