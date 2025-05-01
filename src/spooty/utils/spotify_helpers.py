@@ -56,13 +56,12 @@ def rate_limit():
 
 def generate_state_token():
     """Generate a secure state token for OAuth."""
-    if 'oauth_state' not in st.session_state:
-        st.session_state.oauth_state = secrets.token_urlsafe(32)
-    return st.session_state.oauth_state
+    return secrets.token_urlsafe(32)
 
 def verify_state_token(state: str) -> bool:
     """Verify the OAuth state token."""
-    return state == st.session_state.get('oauth_state')
+    logger.info(f"Verifying state token - Stored: {st.session_state.get('oauth_state')}, Received: {state}")
+    return bool(state and state == st.session_state.get('oauth_state'))
 
 def clear_spotify_credentials():
     """
@@ -120,14 +119,13 @@ def authenticate_spotify() -> Optional[Spotify]:
     SCOPE = " ".join(scopes)
 
     # Initialize Spotify OAuth manager with state token
-    state_token = generate_state_token()
     auth_manager = SpotifyOAuth(
         CLIENT_ID,
         CLIENT_SECRET,
         REDIRECT_URI,
         open_browser=True,
         scope=SCOPE,
-        state=state_token,
+        state=st.session_state.oauth_state,  # Use existing state token
         show_dialog=True
     )
 
@@ -140,7 +138,7 @@ def authenticate_spotify() -> Optional[Spotify]:
             # Verify state token
             received_state = st.session_state.get("received_state", "")
             if not verify_state_token(received_state):
-                logger.error(f"State token verification failed. Expected: {state_token}, Received: {received_state}")
+                logger.error("State token verification failed")
                 st.error("Invalid state token. Please try again.")
                 clear_spotify_credentials()  # Clear credentials on state verification failure
                 return None
@@ -155,6 +153,7 @@ def authenticate_spotify() -> Optional[Spotify]:
         if not token_info:
             # Send user to auth with state token
             auth_url = auth_manager.get_authorize_url()
+            logger.info(f"Generated auth URL with state: {st.session_state.oauth_state}")
             st.warning("To Use App, Authorize Access to Your Spotify Data")
             st.markdown(f"Click [here]({auth_url}) to authorize.")
             return None
