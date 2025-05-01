@@ -119,14 +119,15 @@ def authenticate_spotify() -> Optional[Spotify]:
     ]
     SCOPE = " ".join(scopes)
 
-    # Initialize Spotify OAuth manager with PKCE
+    # Initialize Spotify OAuth manager with state token
+    state_token = generate_state_token()
     auth_manager = SpotifyOAuth(
         CLIENT_ID,
         CLIENT_SECRET,
         REDIRECT_URI,
         open_browser=True,
         scope=SCOPE,
-        state=generate_state_token(),
+        state=state_token,
         show_dialog=True
     )
 
@@ -137,8 +138,11 @@ def authenticate_spotify() -> Optional[Spotify]:
         # Check for authorization code
         if st.session_state.get("code"):
             # Verify state token
-            if not verify_state_token(st.query_params.get("state", "")):
+            received_state = st.session_state.get("received_state", "")
+            if not verify_state_token(received_state):
+                logger.error(f"State token verification failed. Expected: {state_token}, Received: {received_state}")
                 st.error("Invalid state token. Please try again.")
+                clear_spotify_credentials()  # Clear credentials on state verification failure
                 return None
             
             # Get token with rate limiting

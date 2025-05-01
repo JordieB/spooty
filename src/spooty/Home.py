@@ -44,7 +44,10 @@ st.markdown("""
 # Capture query parameters early in the script
 params = st.query_params
 code = params.get("code", "")
-st.session_state["code"] = code
+state = params.get("state", "")
+if code:
+    st.session_state["code"] = code
+    st.session_state["received_state"] = state
 
 # Display welcome message with improved styling
 st.markdown("""
