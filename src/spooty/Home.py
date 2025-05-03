@@ -4,6 +4,7 @@ from datetime import datetime, timedelta
 from spooty.utils.spotify_helpers import (
     authenticate_spotify,
     clear_spotify_credentials,
+    generate_state_token,
 )
 from spooty.utils.logging_setup import get_logger
 
@@ -43,7 +44,20 @@ st.markdown("""
 # Capture query parameters early in the script
 params = st.query_params
 code = params.get("code", "")
-st.session_state["code"] = code
+state = params.get("state", "")
+
+# Generate state token if not exists
+if "oauth_state" not in st.session_state:
+    st.session_state.oauth_state = generate_state_token()
+
+logger.info(f"Current state token: {st.session_state.get('oauth_state')}")
+logger.info(f"Received state: {state}")
+logger.info(f"Received code: {code}")
+
+if code:
+    st.session_state["code"] = code
+    st.session_state["received_state"] = state
+    logger.info("Stored received state and code in session state")
 
 # Display welcome message with improved styling
 st.markdown("""
