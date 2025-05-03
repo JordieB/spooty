@@ -1,7 +1,6 @@
 import streamlit as st
-from streamlit_extras.stylable_container import stylable_container
 import time
-
+from datetime import datetime, timedelta
 from spooty.utils.spotify_helpers import (
     authenticate_spotify,
     clear_spotify_credentials,
@@ -54,6 +53,23 @@ st.markdown("""
     </div>
     """, unsafe_allow_html=True)
 
+# Session timeout settings
+SESSION_TIMEOUT_MINUTES = 30
+now = datetime.now()
+if "last_activity" in st.session_state:
+    last_activity = st.session_state["last_activity"]
+    if isinstance(last_activity, float):
+        last_activity = datetime.fromtimestamp(last_activity)
+    if now - last_activity > timedelta(minutes=SESSION_TIMEOUT_MINUTES):
+        clear_spotify_credentials()
+        st.session_state["last_activity"] = now
+        st.warning(f"Session expired after {SESSION_TIMEOUT_MINUTES} minutes of inactivity. Please re-authenticate.")
+        st.stop()
+else:
+    st.session_state["last_activity"] = now
+# Update last activity on every interaction
+st.session_state["last_activity"] = now
+
 # Display Spotify authentication status and related options
 with st.container():
     cols = st.columns([2, 1])
@@ -88,29 +104,18 @@ with st.container():
     # Sidebar column for actions
     with cols[1]:
         st.markdown("### Actions")
-        with stylable_container(
-            key="action_container",
-            css_styles="""
-                {
-                    background-color: #ffffff;
-                    padding: 1rem;
-                    border-radius: 5px;
-                    box-shadow: 0 2px 4px rgba(0,0,0,0.1);
-                }
-            """
-        ):
-            if st.session_state.get("sp"):
-                st.info("🔒 Manage Spotify Access")
-                if st.button("Disconnect from Spotify", type="secondary"):
-                    with st.spinner("Disconnecting..."):
-                        clear_spotify_credentials()
-                        time.sleep(1)
-                        st.rerun()
-            else:
-                st.warning("🔑 Connect to Spotify to get started")
-                if st.button("Connect to Spotify", type="primary"):
-                    st.session_state["sp"] = authenticate_spotify()
+        if st.session_state.get("sp"):
+            st.info("🔒 Manage Spotify Access")
+            if st.button("Disconnect from Spotify", type="secondary"):
+                with st.spinner("Disconnecting..."):
+                    clear_spotify_credentials()
+                    time.sleep(1)
                     st.rerun()
+        else:
+            st.warning("🔑 Connect to Spotify to get started")
+            if st.button("Connect to Spotify", type="primary"):
+                st.session_state["sp"] = authenticate_spotify()
+                st.rerun()
 
 # Add feature highlights section
 st.markdown("""
