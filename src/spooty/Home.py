@@ -1,5 +1,6 @@
 import streamlit as st
-
+import time
+from datetime import datetime, timedelta
 from spooty.utils.spotify_helpers import (
     authenticate_spotify,
     clear_spotify_credentials,
@@ -19,6 +20,23 @@ st.session_state["code"] = code
 
 # Display welcome message
 st.title("Welcome to Spooty!")
+
+# Session timeout settings
+SESSION_TIMEOUT_MINUTES = 30
+now = datetime.now()
+if "last_activity" in st.session_state:
+    last_activity = st.session_state["last_activity"]
+    if isinstance(last_activity, float):
+        last_activity = datetime.fromtimestamp(last_activity)
+    if now - last_activity > timedelta(minutes=SESSION_TIMEOUT_MINUTES):
+        clear_spotify_credentials()
+        st.session_state["last_activity"] = now
+        st.warning(f"Session expired after {SESSION_TIMEOUT_MINUTES} minutes of inactivity. Please re-authenticate.")
+        st.stop()
+else:
+    st.session_state["last_activity"] = now
+# Update last activity on every interaction
+st.session_state["last_activity"] = now
 
 # Display Spotify authentication status and related options
 with st.container():

@@ -5,6 +5,7 @@ from spooty.utils.spotify_helpers import (
     authenticate_spotify,
     get_playlists,
     sync_playlist_with_liked_songs,
+    log_audit_event,
 )
 
 st.set_page_config(
@@ -20,18 +21,33 @@ st.write(
 )
 
 # Authenticate with Spotify
-sp = authenticate_spotify()
-if not sp:
+try:
+    sp = authenticate_spotify()
+    if not sp:
+        st.stop()
+except Exception as e:
+    st.error(f"Authentication failed: {str(e)}")
+    log_audit_event("AUTH_EXCEPTION", f"Exception during authentication: {e}")
     st.stop()
 
 # Get current user's ID
-current_user = sp.current_user()
-user_id = current_user["id"]
+try:
+    current_user = sp.current_user()
+    user_id = current_user["id"]
+except Exception as e:
+    st.error(f"Failed to get user info: {str(e)}")
+    log_audit_event("USER_INFO_EXCEPTION", f"Exception getting user info: {e}")
+    st.stop()
 
 # Get all playlists
-playlists_df = get_playlists(sp)
-if playlists_df.empty:
-    st.error("No playlists found. Please create a playlist first.")
+try:
+    playlists_df = get_playlists(sp)
+    if playlists_df.empty:
+        st.error("No playlists found. Please create a playlist first.")
+        st.stop()
+except Exception as e:
+    st.error(f"Failed to fetch playlists: {str(e)}")
+    log_audit_event("PLAYLIST_FETCH_EXCEPTION", f"Exception fetching playlists: {e}")
     st.stop()
 
 # Source playlist selection
@@ -87,4 +103,5 @@ if st.button("Sync Playlists"):
             st.markdown(f"[Open Playlist in Spotify]({playlist['external_urls']['spotify']})")
             
         except Exception as e:
-            st.error(f"An error occurred: {str(e)}") 
+            st.error(f"An error occurred: {str(e)}")
+            log_audit_event("PLAYLIST_SYNC_EXCEPTION", f"Exception during playlist sync: {e}") 

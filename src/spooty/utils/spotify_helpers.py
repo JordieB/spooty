@@ -3,12 +3,17 @@ import time
 from typing import Optional, List, Dict
 from functools import lru_cache
 import logging
+from datetime import datetime
 
 import requests
 import pandas as pd
 import streamlit as st
 from spotipy import Spotify  # type: ignore
 from spotipy.oauth2 import SpotifyOAuth, SpotifyOauthError  # type: ignore
+import concurrent.futures
+import gzip
+import io
+from cryptography.fernet import Fernet
 
 # Configure logging
 logging.basicConfig(level=logging.INFO)
@@ -17,6 +22,25 @@ logger = logging.getLogger(__name__)
 # Constants for batch processing
 BATCH_SIZE = 50
 API_RATE_LIMIT_DELAY = 1.0  # seconds
+
+# Fernet encryption key (should be stored securely in production)
+FERNET_KEY = os.environ.get('SPOOTY_FERNET_KEY') or (st.secrets["encryption_key"] if hasattr(st, 'secrets') and "encryption_key" in st.secrets else None)
+if not FERNET_KEY:
+    # Generate a key for development if not set
+    FERNET_KEY = Fernet.generate_key()
+fernet = Fernet(FERNET_KEY)
+
+# Audit logging helper
+def log_audit_event(event_type: str, details: str):
+    audit_logger = logging.getLogger('audit')
+    if not getattr(audit_logger, '_handler_set', False):
+        handler = logging.FileHandler('logs/audit.log', encoding='utf-8')
+        formatter = logging.Formatter('%(asctime)s %(levelname)s %(message)s')
+        handler.setFormatter(formatter)
+        audit_logger.addHandler(handler)
+        audit_logger.setLevel(logging.INFO)
+        audit_logger._handler_set = True
+    audit_logger.info(f"{event_type}: {details}")
 
 
 def clear_spotify_credentials():
@@ -76,10 +100,12 @@ def authenticate_spotify() -> Optional[Spotify]:
             return None
 
         # Token will be automatically refreshed if it is expired
+        log_audit_event("AUTH_SUCCESS", "User authenticated with Spotify.")
         return Spotify(auth_manager=auth_manager)
 
     except SpotifyOauthError as e:
         st.error(f"Authentication error: {e}")
+        log_audit_event("AUTH_FAILURE", f"Spotify OAuth error: {e}")
         # Check if authorization code has expired
         if "Authorization code expired" in str(e):
             st.warning("Your authorization code has expired. Please re-authenticate.")
@@ -144,97 +170,125 @@ def get_playlists(
     return df_playlists
 
 
+# Helper for request queuing with retry and exponential backoff
+def spotify_api_call_with_retry(api_func, *args, max_retries=5, initial_delay=0.5, **kwargs):
+    delay = initial_delay
+    for attempt in range(max_retries):
+        try:
+            return api_func(*args, **kwargs)
+        except Exception as e:
+            # Check for rate limit or transient errors
+            if hasattr(e, 'http_status') and e.http_status == 429:
+                logger.warning(f"Rate limit hit. Retrying in {delay} seconds...")
+                time.sleep(delay)
+                delay *= 2  # Exponential backoff
+            else:
+                logger.error(f"API call failed: {e}")
+                raise
+    raise Exception(f"API call failed after {max_retries} retries.")
+
+
+# Helper for compressing and decompressing DataFrames with encryption
+def compress_df(df: pd.DataFrame) -> bytes:
+    buf = io.BytesIO()
+    with gzip.GzipFile(fileobj=buf, mode='wb') as f:
+        df.to_parquet(f)
+    compressed = buf.getvalue()
+    encrypted = fernet.encrypt(compressed)
+    return encrypted
+
+def decompress_df(data: bytes) -> pd.DataFrame:
+    decrypted = fernet.decrypt(data)
+    buf = io.BytesIO(decrypted)
+    with gzip.GzipFile(fileobj=buf, mode='rb') as f:
+        return pd.read_parquet(f)
+
+
 @st.cache_data(ttl=3600)
-def pull_tracks(_sp: Spotify, playlist_df: pd.DataFrame) -> pd.DataFrame:
+def pull_tracks(_sp: Spotify, playlist_df: pd.DataFrame, compress: bool = True) -> pd.DataFrame:
     """
-    Pull track data for each playlist with batch processing and progress tracking.
+    Pull track data for each playlist with parallel processing, request queuing, progress tracking, and optional compression.
     """
     logger.info("Pulling tracks for %d playlists", len(playlist_df))
-    
-    # Initialize progress tracking
     progress_bar = st.progress(0)
     status_text = st.empty()
     total_playlists = len(playlist_df)
-    
-    # Process playlists in batches
-    tracks_dfs = []
-    for i, playlist_id in enumerate(playlist_df["playlist_id"]):
+    tracks_dfs = [None] * total_playlists
+
+    def fetch_tracks(i_playlist):
+        i, playlist_id = i_playlist
         try:
-            track_data = _sp.playlist_tracks(playlist_id)
-            
-            # Extract relevant track information and transform into DataFrame
+            track_data = spotify_api_call_with_retry(_sp.playlist_tracks, playlist_id)
             tracks = pd.DataFrame([track["track"] for track in track_data["items"]])
             tracks["artist_name"] = tracks["artists"].apply(lambda x: x[0]["name"])
             tracks["artist_id"] = tracks["artists"].apply(lambda x: x[0]["id"])
             tracks = tracks[["artist_name", "artist_id", "name", "id"]]
             tracks.rename(columns={"name": "track_name", "id": "track_id"}, inplace=True)
             tracks["playlist_id"] = playlist_id
-            tracks_dfs.append(tracks)
-            
-            # Update progress
-            progress = (i + 1) / total_playlists
-            progress_bar.progress(progress)
-            status_text.text(f"Processing playlist {i + 1}/{total_playlists}")
-            
-            time.sleep(API_RATE_LIMIT_DELAY)
-            
+            return i, tracks
         except Exception as e:
             logger.error(f"Error processing playlist {playlist_id}: {str(e)}")
             st.warning(f"Error processing playlist {playlist_id}. Skipping...")
-            continue
+            return i, None
+
+    with concurrent.futures.ThreadPoolExecutor() as executor:
+        futures = {executor.submit(fetch_tracks, (i, pid)): i for i, pid in enumerate(playlist_df["playlist_id"])}
+        for count, future in enumerate(concurrent.futures.as_completed(futures)):
+            i, tracks = future.result()
+            tracks_dfs[i] = tracks
+            progress = (count + 1) / total_playlists
+            progress_bar.progress(progress)
+            status_text.text(f"Processing playlist {count + 1}/{total_playlists}")
 
     progress_bar.empty()
     status_text.empty()
-    
-    return pd.concat(tracks_dfs, ignore_index=True)
+    tracks_dfs = [df for df in tracks_dfs if df is not None]
+    result_df = pd.concat(tracks_dfs, ignore_index=True)
+    if compress:
+        return compress_df(result_df)
+    return result_df
 
 
 @st.cache_data(ttl=3600)
-def pull_artist_and_genre(_sp: Spotify, tracks: pd.DataFrame) -> pd.DataFrame:
+def pull_artist_and_genre(_sp: Spotify, tracks: pd.DataFrame, compress: bool = True) -> pd.DataFrame:
     """
-    Pull artist and genre data using track information with batch processing.
+    Pull artist and genre data using track information with parallel processing, request queuing, progress tracking, and optional compression.
     """
     logger.info("Pulling artist and genre data for %d tracks", len(tracks))
-    
-    # Get unique artist IDs from tracks
     unique_artist_ids = tracks["artist_id"].unique()
     total_artists = len(unique_artist_ids)
-    
-    # Initialize progress tracking
     progress_bar = st.progress(0)
     status_text = st.empty()
-    processed_artists_data = []
-    
-    # Process artists in batches
-    for i in range(0, len(unique_artist_ids), BATCH_SIZE):
+    processed_artists_data = [None] * ((len(unique_artist_ids) + BATCH_SIZE - 1) // BATCH_SIZE)
+
+    def fetch_artist_batch(args):
+        idx, batch_ids = args
         try:
-            batch_ids = unique_artist_ids[i:i + BATCH_SIZE]
-            artist_data = _sp.artists(batch_ids)["artists"]
-            
-            # Extract artist information
-            for artist in artist_data:
-                processed_artists_data.append(
-                    [artist["id"], artist["name"], artist["genres"]]
-                )
-            
-            # Update progress
-            progress = min((i + BATCH_SIZE) / total_artists, 1.0)
-            progress_bar.progress(progress)
-            status_text.text(f"Processing artists {i + 1}-{min(i + BATCH_SIZE, total_artists)}/{total_artists}")
-            
-            time.sleep(API_RATE_LIMIT_DELAY)
-            
+            artist_data = spotify_api_call_with_retry(_sp.artists, batch_ids)["artists"]
+            batch_result = [[artist["id"], artist["name"], artist["genres"]] for artist in artist_data]
+            return idx, batch_result
         except Exception as e:
             logger.error(f"Error processing artist batch: {str(e)}")
             st.warning(f"Error processing artist batch. Some data may be missing.")
-            continue
+            return idx, []
+
+    batches = [(i, unique_artist_ids[i:i+BATCH_SIZE]) for i in range(0, len(unique_artist_ids), BATCH_SIZE)]
+    with concurrent.futures.ThreadPoolExecutor() as executor:
+        futures = {executor.submit(fetch_artist_batch, batch): batch[0] for batch in batches}
+        for count, future in enumerate(concurrent.futures.as_completed(futures)):
+            idx, batch_result = future.result()
+            processed_artists_data[idx // BATCH_SIZE] = batch_result
+            progress = min((count + 1) * BATCH_SIZE / total_artists, 1.0)
+            progress_bar.progress(progress)
+            status_text.text(f"Processing artists {min((count + 1) * BATCH_SIZE, total_artists)}/{total_artists}")
 
     progress_bar.empty()
     status_text.empty()
-    
-    return pd.DataFrame(
-        processed_artists_data, columns=["artist_id", "artist_name", "genres"]
-    )
+    flat_data = [item for sublist in processed_artists_data if sublist for item in sublist]
+    result_df = pd.DataFrame(flat_data, columns=["artist_id", "artist_name", "genres"])
+    if compress:
+        return compress_df(result_df)
+    return result_df
 
 
 def set_playlist_public_status(_sp, playlist_id, playlist_name, is_public):
@@ -263,9 +317,11 @@ def set_playlist_public_status(_sp, playlist_id, playlist_name, is_public):
     if response.status_code == 200:
         st.toast((f"Playlist '{playlist_name} ({playlist_id})' privacy status updated "
                  f"successfully."))
+        log_audit_event("PLAYLIST_PRIVACY_CHANGE", f"Playlist '{playlist_name}' ({playlist_id}) set to {'public' if is_public else 'private'}.")
     else:
         st.toast((f"Failed to update playlist '{playlist_name} ({playlist_id})' privacy"
                   f" status. Status code: {response.status_code}"), icon="🚨")
+        log_audit_event("PLAYLIST_PRIVACY_CHANGE_FAIL", f"Failed to update playlist '{playlist_name}' ({playlist_id}) to {'public' if is_public else 'private'}. Status: {response.status_code}")
 
 
 def create_sample_playlist(
@@ -415,5 +471,5 @@ def sync_playlist_with_liked_songs(
         if batch:
             _sp.playlist_add_items(destination_playlist_id, batch)
             time.sleep(0.1)
-
+    log_audit_event("PLAYLIST_SYNC", f"Synced playlist '{source_playlist_id}' to '{destination_playlist_id}'. Tracks added: {len(tracks_to_add)}.")
     return destination_playlist_id

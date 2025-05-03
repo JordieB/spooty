@@ -1,5 +1,6 @@
 import streamlit as st
 from spooty.utils.spotify_helpers import get_playlists, set_playlist_public_status
+from spooty.utils.spotify_helpers import log_audit_event
 
 def main():
     st.title("Spooty's Playlist Privacy Manager")
@@ -9,7 +10,13 @@ def main():
         st.error("Spotify client not initialized.")
         return
 
-    playlists = get_playlists(sp)
+    try:
+        playlists = get_playlists(sp)
+    except Exception as e:
+        st.error(f"Failed to fetch playlists: {str(e)}")
+        log_audit_event("PLAYLIST_FETCH_EXCEPTION", f"Exception fetching playlists: {e}")
+        return
+
     playlist_names = playlists["name"].values
     playlist_ids = playlists["id"].values
 
@@ -52,12 +59,19 @@ def main():
     if make_private:
         for pl_id, pl_name in zip(playlist_ids, playlist_names):
             if pl_name in selected_playlists:
-                set_playlist_public_status(sp, pl_id, pl_name, False)
-
+                try:
+                    set_playlist_public_status(sp, pl_id, pl_name, False)
+                except Exception as e:
+                    st.error(f"Failed to set playlist '{pl_name}' private: {str(e)}")
+                    log_audit_event("PLAYLIST_PRIVACY_EXCEPTION", f"Exception setting playlist '{pl_name}' private: {e}")
     if make_public:
         for pl_id, pl_name in zip(playlist_ids, playlist_names):
             if pl_name in selected_playlists:
-                set_playlist_public_status(sp, pl_id, pl_name, True)
+                try:
+                    set_playlist_public_status(sp, pl_id, pl_name, True)
+                except Exception as e:
+                    st.error(f"Failed to set playlist '{pl_name}' public: {str(e)}")
+                    log_audit_event("PLAYLIST_PRIVACY_EXCEPTION", f"Exception setting playlist '{pl_name}' public: {e}")
 
 if __name__ == "__main__":
     main()

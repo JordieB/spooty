@@ -1,15 +1,25 @@
 import streamlit as st
 
-from spooty.utils.spotify_helpers import create_sample_playlist, refresh_data
+from spooty.utils.spotify_helpers import create_sample_playlist, refresh_data, log_audit_event
 
 # Init Spotify Client
 sp = st.session_state["sp"]
 
 # Grab user_id, used for creating playlists
-user_id = sp.me()["id"]
+try:
+    user_id = sp.me()["id"]
+except Exception as e:
+    st.error(f"Failed to get user info: {str(e)}")
+    log_audit_event("USER_INFO_EXCEPTION", f"Exception getting user info: {e}")
+    st.stop()
 
 # Pull down playlist, track, and genre data (uses cache if possible)
-df = refresh_data(sp)
+try:
+    df = refresh_data(sp)
+except Exception as e:
+    st.error(f"Failed to refresh data: {str(e)}")
+    log_audit_event("REFRESH_DATA_EXCEPTION", f"Exception refreshing data: {e}")
+    st.stop()
 
 # Allow user input
 selected_genre = st.selectbox(
@@ -44,7 +54,12 @@ st.dataframe(display_df.loc[:, ["track_name"]], use_container_width=True)
 # If pressed, create playlists from this sample
 if st.button("Save Sample as Playlist"):
     if selected_genre is not None:
-        snapshot_id = create_sample_playlist(sp, user_id, display_df, selected_genre)
-        st.write(f"Snapshot ID: {snapshot_id}")
+        try:
+            snapshot_id = create_sample_playlist(sp, user_id, display_df, selected_genre)
+            st.write(f"Snapshot ID: {snapshot_id}")
+            log_audit_event("PLAYLIST_CREATE", f"User {user_id} created sample playlist for genre '{selected_genre}' with {len(display_df)} tracks.")
+        except Exception as e:
+            st.error(f"Failed to create playlist: {str(e)}")
+            log_audit_event("PLAYLIST_CREATE_EXCEPTION", f"Exception creating sample playlist: {e}")
     else:
         st.error("Please select a genre before saving the playlist.")
